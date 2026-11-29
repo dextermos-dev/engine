@@ -4,8 +4,8 @@
 //! Addresses hanzoai/engine#165.
 
 use hanzo_engine::{
-    CalledFunction, ChatCompletionChunkResponse, ChunkChoice, Constraint, Delta,
-    ToolCallResponse, ToolCallType, Usage,
+    CalledFunction, ChatCompletionChunkResponse, ChunkChoice, Constraint, Delta, ToolCallResponse,
+    ToolCallType, Usage,
 };
 use hanzo_server_core::{
     openai::{ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, ResponseFormat},
@@ -67,7 +67,12 @@ fn test_streaming_tool_call_deltas_and_done_lifecycle() {
     // Delta 1: tool call init
     let mut chunk1 = create_test_chunk(
         0,
-        Some(vec![create_tool_call(0, "call_weather_1", "get_weather", "{\"loc")]),
+        Some(vec![create_tool_call(
+            0,
+            "call_weather_1",
+            "get_weather",
+            "{\"loc",
+        )]),
         None,
         None,
     );
@@ -77,7 +82,9 @@ fn test_streaming_tool_call_deltas_and_done_lifecycle() {
     assert_eq!(frame1["model"], "hanzo-served-v1");
     assert!(frame1["usage"].is_null());
     assert!(tail1.is_none());
-    let delta1_calls = frame1["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+    let delta1_calls = frame1["choices"][0]["delta"]["tool_calls"]
+        .as_array()
+        .unwrap();
     assert_eq!(delta1_calls.len(), 1);
     assert_eq!(delta1_calls[0]["id"], "call_weather_1");
     assert_eq!(delta1_calls[0]["function"]["name"], "get_weather");
@@ -101,7 +108,10 @@ fn test_streaming_tool_call_deltas_and_done_lifecycle() {
 
     assert_eq!(frame2["model"], "hanzo-served-v1");
     assert_eq!(frame2["choices"][0]["finish_reason"], "tool_calls");
-    assert!(tail2.is_some(), "Tail usage must be produced when include_usage is true");
+    assert!(
+        tail2.is_some(),
+        "Tail usage must be produced when include_usage is true"
+    );
     let tail_val = tail2.unwrap();
     assert_eq!(tail_val["usage"]["completion_tokens"], 15);
     assert_eq!(tail_val["usage"]["prompt_tokens"], 30);
@@ -127,7 +137,11 @@ fn test_shape_framing_and_first_call_parallel_control() {
 
     first_call_single.chunk(&mut multi_chunk);
     let kept_calls = multi_chunk.choices[0].delta.tool_calls.as_ref().unwrap();
-    assert_eq!(kept_calls.len(), 1, "Only first tool call must be kept when single_call is true");
+    assert_eq!(
+        kept_calls.len(),
+        1,
+        "Only first tool call must be kept when single_call is true"
+    );
     assert_eq!(kept_calls[0].function.name, "lookup_ticker");
     assert_eq!(kept_calls[0].id, "call_1");
 
@@ -144,8 +158,16 @@ fn test_shape_framing_and_first_call_parallel_control() {
     );
 
     first_call_parallel.chunk(&mut multi_chunk_parallel);
-    let kept_parallel = multi_chunk_parallel.choices[0].delta.tool_calls.as_ref().unwrap();
-    assert_eq!(kept_parallel.len(), 2, "Both tool calls must be retained in parallel mode");
+    let kept_parallel = multi_chunk_parallel.choices[0]
+        .delta
+        .tool_calls
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        kept_parallel.len(),
+        2,
+        "Both tool calls must be retained in parallel mode"
+    );
 
     // 3. Framing chunk formatting with include_usage and model rewrite
     let framing = Framing {
@@ -164,7 +186,10 @@ fn test_shape_framing_and_first_call_parallel_control() {
 
     assert_eq!(frame["model"], "served-model-id");
     assert!(frame["usage"].is_null());
-    assert!(tail.is_some(), "Tail usage frame must be emitted when include_usage is true");
+    assert!(
+        tail.is_some(),
+        "Tail usage frame must be emitted when include_usage is true"
+    );
     let tail_val = tail.unwrap();
     assert_eq!(tail_val["usage"]["completion_tokens"], 10);
 }
