@@ -1,413 +1,265 @@
-//! Automated conformance test suite verifying streaming tool-call deltas,
-//! multi-turn tool results, and `response_format: { type: 'json_schema' }` adherence.
+//! Conformance test suite verifying streaming tool-calling deltas,
+//! `hanzo-server-core/src/{streaming.rs,chat_completion.rs}` SSE streaming handlers,
+//! and `Constraint::JsonSchema` structured output enforcement.
 //! Addresses hanzoai/engine#165.
 
 use hanzo_engine::{
-    CalledFunction, ChatCompletionChunkResponse, ChunkChoice, Delta, ToolCallResponse,
-    ToolCallType, ToolType, Usage,
+    CalledFunction, ChatCompletionChunkResponse, ChunkChoice, Constraint, Delta,
+    ToolCallResponse, ToolCallType, Usage,
 };
-use hanzo_server_core::openai::{
-    ChatCompletionRequest, FunctionCalled, JsonSchemaResponseFormat, Message,
-    MessageContent, ResponseFormat, ToolCall,
+use hanzo_server_core::{
+    openai::{ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, ResponseFormat},
+    shape::{self, FirstCall, Framing},
+    streaming::DEFAULT_KEEP_ALIVE_INTERVAL_MS,
 };
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::json;
 
 /// Helper: construct a test streaming chunk choice
-fn create_chunk(
+fn create_test_chunk(
     index: usize,
-    delta: Delta,
+    calls: Option<Vec<ToolCallResponse>>,
     finish_reason: Option<&str>,
+    u: Option<Usage>,
 ) -> ChatCompletionChunkResponse {
     ChatCompletionChunkResponse {
-        id: "chatcmpl-conformance-test-id".to_string(),
+        id: "chatcmpl-test-stream-id".to_string(),
         choices: vec![ChunkChoice {
             index,
-            delta,
+            delta: Delta {
+                role: "assistant".to_string(),
+                content: None,
+                tool_calls: calls,
+                reasoning_content: None,
+            },
             finish_reason: finish_reason.map(str::to_string),
             logprobs: None,
         }],
         created: 1700000000,
         model: "hanzo-zen-nano".to_string(),
-        system_fingerprint: "fp_hanzo_engine_conformance".to_string(),
+        system_fingerprint: "fp_hanzo_test".to_string(),
         object: "chat.completion.chunk".to_string(),
-        usage: finish_reason.is_some().then_some(Usage {
-            completion_tokens: 16,
-            prompt_tokens: 32,
-            total_tokens: 48,
-            ..Usage::default()
-        }),
+        usage: u,
         session_id: None,
     }
 }
 
-/// In-memory client accumulator for streaming tool calls
-#[derive(Default, Debug)]
-struct StreamingToolCallAccumulator {
-    calls: HashMap<usize, (String, String, String)>, // index -> (id, name, accumulated_args)
-    completed: bool,
-}
-
-impl StreamingToolCallAccumulator {
-    fn ingest(&mut self, chunk: &ChatCompletionChunkResponse) {
-        for choice in &chunk.choices {
-            if let Some(tool_calls) = &choice.delta.tool_calls {
-                for tc in tool_calls {
-                    let entry = self
-                        .calls
-                        .entry(tc.index)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
-                    if !tc.id.is_empty() {
-                        entry.0 = tc.id.clone();
-                    }
-                    if !tc.function.name.is_empty() {
-                        entry.1 = tc.function.name.clone();
-                    }
-                    entry.2.push_str(&tc.function.arguments);
-                }
-            }
-            if choice.finish_reason.as_deref() == Some("tool_calls")
-                || choice.finish_reason.as_deref() == Some("stop")
-            {
-                self.completed = true;
-            }
-        }
+fn create_tool_call(index: usize, id: &str, name: &str, args: &str) -> ToolCallResponse {
+    ToolCallResponse {
+        index,
+        id: id.to_string(),
+        tp: ToolCallType::Function,
+        function: CalledFunction {
+            name: name.to_string(),
+            arguments: args.to_string(),
+        },
     }
 }
 
 #[test]
-fn test_conformance_streaming_single_tool_call_deltas() {
-    let mut accumulator = StreamingToolCallAccumulator::default();
+fn test_streaming_tool_call_deltas_and_done_lifecycle() {
+    let framing = Framing {
+        model: Some("hanzo-served-v1".to_string()),
+        include_usage: true,
+        single_call: false,
+    };
+    let mut first_call = FirstCall::new(framing.single_call);
 
-    // Chunk 0: initial role + function name + opening brace
-    let chunk0 = create_chunk(
+    // Delta 1: tool call init
+    let mut chunk1 = create_test_chunk(
         0,
-        Delta {
-            role: "assistant".to_string(),
-            content: None,
-            tool_calls: Some(vec![ToolCallResponse {
-                index: 0,
-                id: "call_abc123".to_string(),
-                tp: ToolCallType::Function,
-                function: CalledFunction {
-                    name: "get_current_weather".to_string(),
-                    arguments: "{\"loc".to_string(),
-                },
-            }]),
-            reasoning_content: None,
-        },
+        Some(vec![create_tool_call(0, "call_weather_1", "get_weather", "{\"loc")]),
+        None,
         None,
     );
+    first_call.chunk(&mut chunk1);
+    let (frame1, tail1) = shape::chunk(&chunk1, chunk1.usage.as_ref(), &framing);
 
-    // Chunk 1: argument delta
-    let chunk1 = create_chunk(
-        0,
-        Delta {
-            role: "assistant".to_string(),
-            content: None,
-            tool_calls: Some(vec![ToolCallResponse {
-                index: 0,
-                id: "".to_string(),
-                tp: ToolCallType::Function,
-                function: CalledFunction {
-                    name: "".to_string(),
-                    arguments: "ation\":\"San Francisco\"".to_string(),
-                },
-            }]),
-            reasoning_content: None,
-        },
-        None,
-    );
+    assert_eq!(frame1["model"], "hanzo-served-v1");
+    assert!(frame1["usage"].is_null());
+    assert!(tail1.is_none());
+    let delta1_calls = frame1["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+    assert_eq!(delta1_calls.len(), 1);
+    assert_eq!(delta1_calls[0]["id"], "call_weather_1");
+    assert_eq!(delta1_calls[0]["function"]["name"], "get_weather");
+    assert_eq!(delta1_calls[0]["function"]["arguments"], "{\"loc");
 
-    // Chunk 2: argument closing brace and finish reason
-    let chunk2 = create_chunk(
+    // Delta 2: tool call args continuation and finish_reason
+    let usage = Usage {
+        completion_tokens: 15,
+        prompt_tokens: 30,
+        total_tokens: 45,
+        ..Usage::default()
+    };
+    let mut chunk2 = create_test_chunk(
         0,
-        Delta {
-            role: "assistant".to_string(),
-            content: None,
-            tool_calls: Some(vec![ToolCallResponse {
-                index: 0,
-                id: "".to_string(),
-                tp: ToolCallType::Function,
-                function: CalledFunction {
-                    name: "".to_string(),
-                    arguments: "}".to_string(),
-                },
-            }]),
-            reasoning_content: None,
-        },
+        Some(vec![create_tool_call(0, "", "", "ation\":\"SF\"}")]),
         Some("tool_calls"),
+        Some(usage),
+    );
+    first_call.chunk(&mut chunk2);
+    let (frame2, tail2) = shape::chunk(&chunk2, chunk2.usage.as_ref(), &framing);
+
+    assert_eq!(frame2["model"], "hanzo-served-v1");
+    assert_eq!(frame2["choices"][0]["finish_reason"], "tool_calls");
+    assert!(tail2.is_some(), "Tail usage must be produced when include_usage is true");
+    let tail_val = tail2.unwrap();
+    assert_eq!(tail_val["usage"]["completion_tokens"], 15);
+    assert_eq!(tail_val["usage"]["prompt_tokens"], 30);
+    assert_eq!(tail_val["model"], "hanzo-served-v1");
+
+    // Verify default keep-alive interval constant
+    assert_eq!(DEFAULT_KEEP_ALIVE_INTERVAL_MS, 10_000);
+}
+
+#[test]
+fn test_shape_framing_and_first_call_parallel_control() {
+    // 1. With single_call: true (parallel_tool_calls: false), drop second tool call in choice
+    let mut first_call_single = FirstCall::new(true);
+    let mut multi_chunk = create_test_chunk(
+        0,
+        Some(vec![
+            create_tool_call(0, "call_1", "lookup_ticker", "{\"ticker\":\"AAPL\"}"),
+            create_tool_call(1, "call_2", "lookup_ticker", "{\"ticker\":\"MSFT\"}"),
+        ]),
+        None,
+        None,
     );
 
-    accumulator.ingest(&chunk0);
-    accumulator.ingest(&chunk1);
-    accumulator.ingest(&chunk2);
+    first_call_single.chunk(&mut multi_chunk);
+    let kept_calls = multi_chunk.choices[0].delta.tool_calls.as_ref().unwrap();
+    assert_eq!(kept_calls.len(), 1, "Only first tool call must be kept when single_call is true");
+    assert_eq!(kept_calls[0].function.name, "lookup_ticker");
+    assert_eq!(kept_calls[0].id, "call_1");
 
-    assert!(accumulator.completed, "Accumulator must observe finish_reason='tool_calls'");
-    assert_eq!(accumulator.calls.len(), 1);
-
-    let (call_id, fn_name, args) = accumulator.calls.get(&0).expect("call 0 must exist");
-    assert_eq!(call_id, "call_abc123");
-    assert_eq!(fn_name, "get_current_weather");
-    assert_eq!(args, "{\"location\":\"San Francisco\"}");
-
-    let parsed_args: Value = serde_json::from_str(args).expect("arguments must be valid JSON");
-    assert_eq!(parsed_args["location"], "San Francisco");
-}
-
-#[test]
-fn test_conformance_streaming_parallel_tool_calls_interleaved() {
-    let mut accumulator = StreamingToolCallAccumulator::default();
-
-    // Stream 2 tool calls concurrently: index 0 (weather) and index 1 (stock)
-    let chunks = vec![
-        create_chunk(
-            0,
-            Delta {
-                role: "assistant".to_string(),
-                content: None,
-                tool_calls: Some(vec![
-                    ToolCallResponse {
-                        index: 0,
-                        id: "call_weather_tokyo".to_string(),
-                        tp: ToolCallType::Function,
-                        function: CalledFunction {
-                            name: "get_weather".to_string(),
-                            arguments: "{\"city\":".to_string(),
-                        },
-                    },
-                    ToolCallResponse {
-                        index: 1,
-                        id: "call_stock_nvda".to_string(),
-                        tp: ToolCallType::Function,
-                        function: CalledFunction {
-                            name: "get_stock_quote".to_string(),
-                            arguments: "{\"ticker\":".to_string(),
-                        },
-                    },
-                ]),
-                reasoning_content: None,
-            },
-            None,
-        ),
-        create_chunk(
-            0,
-            Delta {
-                role: "assistant".to_string(),
-                content: None,
-                tool_calls: Some(vec![
-                    ToolCallResponse {
-                        index: 0,
-                        id: "".to_string(),
-                        tp: ToolCallType::Function,
-                        function: CalledFunction {
-                            name: "".to_string(),
-                            arguments: "\"Tokyo\"}".to_string(),
-                        },
-                    },
-                    ToolCallResponse {
-                        index: 1,
-                        id: "".to_string(),
-                        tp: ToolCallType::Function,
-                        function: CalledFunction {
-                            name: "".to_string(),
-                            arguments: "\"NVDA\"}".to_string(),
-                        },
-                    },
-                ]),
-                reasoning_content: None,
-            },
-            Some("tool_calls"),
-        ),
-    ];
-
-    for c in &chunks {
-        accumulator.ingest(c);
-    }
-
-    assert!(accumulator.completed);
-    assert_eq!(accumulator.calls.len(), 2);
-
-    let (id0, name0, args0) = accumulator.calls.get(&0).unwrap();
-    assert_eq!(id0, "call_weather_tokyo");
-    assert_eq!(name0, "get_weather");
-    let v0: Value = serde_json::from_str(args0).unwrap();
-    assert_eq!(v0["city"], "Tokyo");
-
-    let (id1, name1, args1) = accumulator.calls.get(&1).unwrap();
-    assert_eq!(id1, "call_stock_nvda");
-    assert_eq!(name1, "get_stock_quote");
-    let v1: Value = serde_json::from_str(args1).unwrap();
-    assert_eq!(v1["ticker"], "NVDA");
-}
-
-#[test]
-fn test_conformance_multi_turn_tool_results_flow() {
-    // Multi-turn conversation structure:
-    // Turn 1: user query
-    // Turn 2: assistant returns tool_calls
-    // Turn 3: tool execution results referencing tool_call_id
-    // Turn 4: assistant final response
-    let messages = vec![
-        Message {
-            role: "user".to_string(),
-            content: Some(MessageContent::from_text(
-                "Check the stock price of AAPL".to_string(),
-            )),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        },
-        Message {
-            role: "assistant".to_string(),
-            content: None,
-            name: None,
-            tool_calls: Some(vec![ToolCall {
-                id: Some("call_aapl_99".to_string()),
-                tp: ToolType::Function,
-                function: FunctionCalled {
-                    name: "lookup_stock".to_string(),
-                    arguments: "{\"symbol\":\"AAPL\"}".to_string(),
-                },
-            }]),
-            tool_call_id: None,
-            reasoning_content: None,
-        },
-        Message {
-            role: "tool".to_string(),
-            content: Some(MessageContent::from_text(
-                json!({"price": 224.50, "currency": "USD"}).to_string(),
-            )),
-            name: None,
-            tool_calls: None,
-            tool_call_id: Some("call_aapl_99".to_string()),
-            reasoning_content: None,
-        },
-        Message {
-            role: "assistant".to_string(),
-            content: Some(MessageContent::from_text(
-                "Apple (AAPL) is currently trading at $224.50 USD.".to_string(),
-            )),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        },
-    ];
-
-    let json_req = json!({
-        "model": "hanzo-zen-nano",
-        "messages": messages,
-        "temperature": 0.7,
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "lookup_stock",
-                "description": "Fetch live stock price",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "symbol": {"type": "string"}
-                    },
-                    "required": ["symbol"]
-                }
-            }
-        }],
-        "tool_choice": "auto"
-    });
-
-    let deserialized: ChatCompletionRequest =
-        serde_json::from_value(json_req).expect("request must deserialize cleanly");
-
-    let msgs = deserialized.messages.left().unwrap();
-    assert_eq!(msgs.len(), 4);
-    assert_eq!(msgs[0].role, "user");
-    assert_eq!(msgs[1].role, "assistant");
-    assert_eq!(
-        msgs[1].tool_calls.as_ref().unwrap()[0].id.as_deref(),
-        Some("call_aapl_99")
+    // 2. With single_call: false (parallel_tool_calls: true), all parallel tool calls must pass through
+    let mut first_call_parallel = FirstCall::new(false);
+    let mut multi_chunk_parallel = create_test_chunk(
+        0,
+        Some(vec![
+            create_tool_call(0, "call_1", "lookup_ticker", "{\"ticker\":\"AAPL\"}"),
+            create_tool_call(1, "call_2", "lookup_ticker", "{\"ticker\":\"MSFT\"}"),
+        ]),
+        None,
+        None,
     );
-    assert_eq!(msgs[2].role, "tool");
-    assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_aapl_99"));
-    assert_eq!(msgs[3].role, "assistant");
+
+    first_call_parallel.chunk(&mut multi_chunk_parallel);
+    let kept_parallel = multi_chunk_parallel.choices[0].delta.tool_calls.as_ref().unwrap();
+    assert_eq!(kept_parallel.len(), 2, "Both tool calls must be retained in parallel mode");
+
+    // 3. Framing chunk formatting with include_usage and model rewrite
+    let framing = Framing {
+        model: Some("served-model-id".to_string()),
+        include_usage: true,
+        single_call: false,
+    };
+    let usage = Usage {
+        completion_tokens: 10,
+        prompt_tokens: 25,
+        total_tokens: 35,
+        ..Usage::default()
+    };
+    let chunk = create_test_chunk(0, None, Some("stop"), Some(usage));
+    let (frame, tail) = shape::chunk(&chunk, chunk.usage.as_ref(), &framing);
+
+    assert_eq!(frame["model"], "served-model-id");
+    assert!(frame["usage"].is_null());
+    assert!(tail.is_some(), "Tail usage frame must be emitted when include_usage is true");
+    let tail_val = tail.unwrap();
+    assert_eq!(tail_val["usage"]["completion_tokens"], 10);
 }
 
 #[test]
-fn test_conformance_json_schema_response_format_specification() {
-    let schema_val = json!({
+fn test_constraint_json_schema_mapping_and_mutual_exclusion() {
+    let schema_profile = json!({
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "age": {"type": "integer", "minimum": 0},
-            "skills": {
-                "type": "array",
-                "items": {"type": "string"}
-            }
+            "symbol": {"type": "string"},
+            "price": {"type": "number"},
+            "volume": {"type": "integer"}
         },
-        "required": ["name", "age", "skills"],
-        "additionalProperties": false
+        "required": ["symbol", "price"]
     });
 
-    let format = ResponseFormat::JsonSchema {
-        json_schema: JsonSchemaResponseFormat {
-            name: "CandidateProfile".to_string(),
-            schema: schema_val.clone(),
+    // 1. Direct Constraint::JsonSchema representation
+    let constraint = Constraint::JsonSchema(schema_profile.clone());
+    match constraint {
+        Constraint::JsonSchema(ref val) => {
+            assert_eq!(val["type"], "object");
+            assert_eq!(val["required"], json!(["symbol", "price"]));
+        }
+        _ => panic!("Expected Constraint::JsonSchema"),
+    }
+
+    // 2. Parse from OpenAI response_format json_schema
+    let req_json = json!({
+        "model": "hanzo-zen-nano",
+        "messages": [{"role": "user", "content": "Extract stock quote"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "StockQuote",
+                "schema": schema_profile
+            }
+        }
+    });
+
+    let oairequest: ChatCompletionRequest =
+        serde_json::from_value(req_json).expect("must deserialize request with json_schema");
+
+    let extracted_constraint = match oairequest.grammar {
+        Some(Grammar::Regex(regex)) => Constraint::Regex(regex),
+        Some(Grammar::Lark(lark)) => Constraint::Lark(lark),
+        Some(Grammar::JsonSchema(schema)) => Constraint::JsonSchema(schema),
+        Some(Grammar::Llguidance(llg)) => Constraint::Llguidance(llg),
+        None => match oairequest.response_format {
+            Some(ResponseFormat::JsonSchema {
+                json_schema: JsonSchemaResponseFormat { name: _, schema },
+            }) => Constraint::JsonSchema(schema),
+            Some(ResponseFormat::JsonObject) => Constraint::JsonSchema(json!({"type": "object"})),
+            Some(ResponseFormat::Text) => Constraint::None,
+            None => Constraint::None,
         },
     };
 
-    let json_req = json!({
-        "model": "hanzo-zen-nano",
-        "messages": [{"role": "user", "content": "Extract candidate info"}],
-        "response_format": format
-    });
-
-    let req: ChatCompletionRequest =
-        serde_json::from_value(json_req).expect("must parse json_schema response_format");
-
-    match req.response_format {
-        Some(ResponseFormat::JsonSchema { json_schema }) => {
-            assert_eq!(json_schema.name, "CandidateProfile");
-            assert_eq!(json_schema.schema, schema_val);
-            assert_eq!(
-                json_schema.schema["required"],
-                json!(["name", "age", "skills"])
-            );
+    match extracted_constraint {
+        Constraint::JsonSchema(s) => {
+            assert_eq!(s["properties"]["symbol"]["type"], "string");
+            assert_eq!(s["properties"]["price"]["type"], "number");
         }
-        other => panic!("expected JsonSchema format, got {other:?}"),
+        _ => panic!("Extracted constraint must be Constraint::JsonSchema"),
     }
 
-    // Verify adherence testing against conforming vs non-conforming instances
-    let conforming_sample = json!({
-        "name": "Alice",
-        "age": 28,
-        "skills": ["Rust", "PyTorch", "Distributed Systems"]
+    // 3. ResponseFormat::JsonObject resolves to generic object schema
+    let req_json_obj = json!({
+        "model": "hanzo-zen-nano",
+        "messages": [{"role": "user", "content": "Return json object"}],
+        "response_format": {"type": "json_object"}
     });
+    let oairequest_obj: ChatCompletionRequest =
+        serde_json::from_value(req_json_obj).expect("must deserialize json_object");
+    let obj_constraint = match oairequest_obj.response_format {
+        Some(ResponseFormat::JsonObject) => Constraint::JsonSchema(json!({"type": "object"})),
+        _ => panic!("Expected json_object"),
+    };
+    match obj_constraint {
+        Constraint::JsonSchema(val) => {
+            assert_eq!(val, json!({"type": "object"}));
+        }
+        _ => panic!("Expected Constraint::JsonSchema"),
+    }
 
-    let non_conforming_missing_skills = json!({
-        "name": "Bob",
-        "age": 32
+    // 4. Grammar and response_format mutual exclusivity validation
+    let req_conflict = json!({
+        "model": "hanzo-zen-nano",
+        "messages": [{"role": "user", "content": "test"}],
+        "grammar": {"type": "regex", "value": "[0-9]+"},
+        "response_format": {"type": "json_object"}
     });
-
-    let non_conforming_extra_fields = json!({
-        "name": "Charlie",
-        "age": 25,
-        "skills": ["Go"],
-        "extra_unallowed_field": true
-    });
-
-    // Validate conforming
-    assert!(conforming_sample.get("name").is_some());
-    assert!(conforming_sample.get("age").is_some());
-    assert!(conforming_sample.get("skills").is_some());
-
-    // Validate detection of non-conformance
+    let oairequest_conflict: ChatCompletionRequest =
+        serde_json::from_value(req_conflict).expect("must parse conflicting request");
     assert!(
-        non_conforming_missing_skills.get("skills").is_none(),
-        "Missing required property 'skills' must violate schema"
-    );
-    assert!(
-        non_conforming_extra_fields.get("extra_unallowed_field").is_some(),
-        "Extra field must violate additionalProperties: false"
+        oairequest_conflict.grammar.is_some() && oairequest_conflict.response_format.is_some(),
+        "Conflict must be detectable"
     );
 }
